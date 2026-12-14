@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Liveness / Anti-Spoof Test Client</title>
+</head>
+<body>
+
+  <h1>Liveness / Anti-Spoof Detection - Test Client</h1>
+
+  <p>
+    API Key (leave blank if server has none configured):
+    <input type="text" id="apiKey" placeholder="optional">
+  </p>
+
+  <p>
+    <button id="startBtn">Start Camera + Connect</button>
+    <button id="stopBtn">Stop</button>
+  </p>
+
+  <p>Session ID: <span id="sessionId">-</span></p>
+  <p>Connection status: <span id="connStatus">disconnected</span></p>
+
+  <p>
+    <video id="localVideo" autoplay playsinline muted width="480" height="360"></video>
+  </p>
+
+  <h2>Verdict</h2>
+  <p>Current: <span id="verdict">-</span></p>
+  <p>Face present: <span id="facePresent">-</span></p>
+  <p>Motion ok: <span id="motionOk">-</span></p>
+  <p>Blink detected: <span id="blinkOk">-</span></p>
+  <p>Anti-spoof ok: <span id="spoofOk">-</span></p>
+
+  <h2>Debug signals</h2>
+  <p>Avg motion score: <span id="dbgMotionScore">-</span> (threshold: <span id="dbgMotionThresh">-</span>)</p>
+  <p>Avg spoof score: <span id="dbgSpoofScore">-</span> (threshold: <span id="dbgSpoofThresh">-</span>)</p>
+  <p>Latest EAR: <span id="dbgEar">-</span> (blink threshold: <span id="dbgEarThresh">-</span>)</p>
+  <p>Frames processed: <span id="framesProcessed">-</span></p>
+
+  <h2>Event Log</h2>
+  <pre id="log"></pre>
+
+  <script>
+    const SERVER_ORIGIN = window.location.origin;
+    const WS_ORIGIN = SERVER_ORIGIN.replace(/^http/, "ws");
+
+    let pc = null;
+    let localStream = null;
+    let ws = null;
+    let evtSource = null;
+    let sessionId = null;
+
+    function apiKey() {
+      return document.getElementById("apiKey").value.trim();
+    }
+
+    function withApiKey(url) {
+      const key = apiKey();
+      if (!key) return url;
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}api_key=${encodeURIComponent(key)}`;
+    }
+
+    function log(msg) {
+      const el = document.getElementById("log");
+      const time = new Date().toLocaleTimeString();
+      el.textContent = `[${time}] ${msg}\n` + el.textContent;
+    }
+
+    function setStatus(text) {
+      document.getElementById("connStatus").textContent = text;
+    }
+
+    async function fetchNewSession() {
+      const headers = {};
+      const key = apiKey();
+      if (key) headers["X-API-Key"] = key;
+
+      const res = await fetch(SERVER_ORIGIN + "/new_session", { headers });
+      if (!res.ok) {
+        const body = await res.text();
+        throw new Error(`failed to get session id: ${res.status} ${body}`);
+      }
+      return res.json();
+    }
+
+    function updateVerdictUI(data) {
+      if (data.verdict) document.getElementById("verdict").textContent = data.verdict;
+      if ("face_present" in data) document.getElementById("facePresent").textContent = data.face_present;
+      if ("motion_ok" in data) document.getElementById("motionOk").textContent = data.motion_ok;
+      if ("blink_detected" in data) document.getElementById("blinkOk").textContent = data.blink_detected;
+      if ("spoof_ok" in data) document.getElementById("spoofOk").textContent = data.spoof_ok;
+      if ("frames_processed" in data) document.getElementById("framesProcessed").textContent = data.frames_processed;
+
+      if (data.debug) {
+        document.getElementById("dbgMotionScore").textContent = data.debug.avg_motion_score;
+        document.getElementById("dbgMotionThresh").textContent = data.debug.motion_threshold;
+        document.getElementById("dbgSpoofScore").textContent = data.debug.avg_spoof_score;
+        document.getElementById("dbgSpoofThresh").textContent = data.debug.spoof_threshold;
+        document.getElementById("dbgEar").textContent = data.debug.latest_ear;
+        document.getElementById("dbgEarThresh").textContent = data.debug.ear_blink_threshold;
+      }
+    }
+
+    function connectSSE(sessionId) {
+      evtSource = new EventSource(withApiKey(SERVER_ORIGIN + "/alerts/" + sessionId));
+
+      evtSource.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === "connected") {
+            log("SSE connected for session " + data.session_id);
+            return;
+          }
+          if (data.type === "error") {
+            log("ALERT STREAM ERROR: " + data.message);
+            return;
+          }
+          const label = data.type === "heartbeat" ? "heartbeat" : "VERDICT CHANGE";
+          log(`${label}: ${data.verdict} (motion=${data.motion_ok}, blink=${data.blink_detected}, spoof_ok=${data.spoof_ok})`);
+          updateVerdictUI(data);
+        } catch (err) {
+          log("failed to parse SSE event: " + err.message);
+        }
+      };
+
+      evtSource.onerror = () => {
+        log("SSE connection error / closed");
+      };
+    }
+
+    async function start() {
+      try {
+        const sessionInfo = await fetchNewSession();
+        sessionId = sessionInfo.session_id;
+        document.getElementById("sessionId").textContent = sessionId;
+        log("Got session id: " + sessionId);
+
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        document.getElementById("localVideo").srcObject = localStream;
+
+        const iceServers = sessionInfo.ice_servers && sessionInfo.ice_servers.length
+          ? sessionInfo.ice_servers
+          : [{ urls: "stun:stun.l.google.com:19302" }];
+
+        pc = new RTCPeerConnection({ iceServers });
+
+        pc.oniceconnectionstatechange = () => {
+          setStatus("ice: " + pc.iceConnectionState);
+          log("ICE connection state: " + pc.iceConnectionState);
+        };
+
+        pc.onconnectionstatechange = () => {
+          log("Peer connection state: " + pc.connectionState);
+        };
+
+        for (const track of localStream.getTracks()) {
+          pc.addTrack(track, localStream);
+        }
+
+        ws = new WebSocket(withApiKey(WS_ORIGIN + "/ws/signal/" + sessionId));
+
+        ws.onopen = async () => {
+          setStatus("signaling open, negotiating...");
+          log("WebSocket signaling channel open");
+
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+
+          await waitForIceGatheringComplete(pc);
+
+          ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription.sdp }));
+          log("Sent offer to server");
+        };
+
+        ws.onmessage = async (event) => {
+          let message;
+          try {
+            message = JSON.parse(event.data);
+          } catch (err) {
+            log("Failed to parse signaling message: " + err.message);
+            return;
+          }
+
+          if (message.type === "answer") {
+            await pc.setRemoteDescription({ type: "answer", sdp: message.sdp });
+            setStatus("connected");
+            log("Received answer, connection established");
+            connectSSE(sessionId);
+          } else if (message.type === "error") {
+            log("Signaling error: " + message.message);
+          } else if (message.type === "pong") {
+            log("pong received");
+          }
+        };
+
+        ws.onerror = () => {
+          log("WebSocket error");
+          setStatus("error");
+        };
+
+        ws.onclose = () => {
+          log("WebSocket signaling channel closed");
+          setStatus("disconnected");
+        };
+
+      } catch (err) {
+        log("Failed to start: " + err.message);
+        setStatus("error");
+      }
+    }
+
+    function waitForIceGatheringComplete(pc) {
+      return new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") {
+          resolve();
+          return;
+        }
+        function check() {
+          if (pc.iceGatheringState === "complete") {
+            pc.removeEventListener("icegatheringstatechange", check);
+            resolve();
+          }
+        }
+        pc.addEventListener("icegatheringstatechange", check);
+        setTimeout(resolve, 3000);
+      });
+    }
+
+    function stop() {
+      try {
+        if (ws) { ws.close(); ws = null; }
+        if (evtSource) { evtSource.close(); evtSource = null; }
+        if (pc) { pc.close(); pc = null; }
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+          localStream = null;
+        }
+        document.getElementById("localVideo").srcObject = null;
+        setStatus("disconnected");
+        log("Stopped session " + sessionId);
+      } catch (err) {
+        log("Error while stopping: " + err.message);
+      }
+    }
+
+    document.getElementById("startBtn").addEventListener("click", start);
+    document.getElementById("stopBtn").addEventListener("click", stop);
+  </script>
+
+</body>
+</html>
